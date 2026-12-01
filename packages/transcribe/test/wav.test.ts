@@ -1,9 +1,9 @@
+import { Buffer } from "node:buffer";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { readWavInfo, readWavSlice, wavFromPcm } from "../src/audio.js";
 import { tempDir } from "./helpers.js";
-
 // Every WAV here is built in memory, so none of these tests need ffmpeg.
 
 const dir = tempDir("clipy-wav-test-");
@@ -160,6 +160,28 @@ describe("readWavInfo", () => {
   it("rejects a file with no data chunk", async () => {
     const path = writeFile(riff(chunk("fmt ", fmtBody(16_000, 1, 16)), chunk("LIST", Buffer.from("INFO", "ascii"))));
     await expect(readWavInfo(path)).rejects.toThrow(`${path} has no PCM data chunk`);
+  });
+
+  it("reads WAV files with metadata chunks larger than 64 KB", async () => {
+    const largeList = chunk("LIST", Buffer.alloc(64 * 1024));
+
+    const path = writeFile(
+      riff(
+        largeList,
+        chunk("fmt ", fmtBody(16_000, 1, 16)),
+        chunk("data", pcm(3_200)),
+      ),
+    );
+
+    const info = await readWavInfo(path);
+
+    expect(info).toMatchObject({
+      sampleRate: 16_000,
+      channels: 1,
+      bitsPerSample: 16,
+      dataBytes: 3_200,
+      durationSec: 0.1,
+    });
   });
 });
 

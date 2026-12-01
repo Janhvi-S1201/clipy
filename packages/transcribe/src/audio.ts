@@ -215,44 +215,118 @@ export interface WavInfo {
 }
 
 /** Read a PCM WAV header (RIFF chunks, so extra LIST chunks are skipped). */
+
 export async function readWavInfo(path: string): Promise<WavInfo> {
   const size = (await stat(path)).size;
   const fh = await open(path, "r");
+
   try {
-    const head = Buffer.alloc(Math.min(size, 64 * 1024));
-    await fh.read(head, 0, head.length, 0);
-    if (head.toString("ascii", 0, 4) !== "RIFF" || head.toString("ascii", 8, 12) !== "WAVE") {
+    // Read only the requested bytes from a specific file position.
+    // Handle partial reads instead of assuming one read fills the buffer.
+    const readAt = async (length: number, position: number) => {
+      const buffer = Buffer.alloc(length);
+      let bytesRead = 0;
+
+      while (bytesRead < length) {
+        const result = await fh.read(
+          buffer,
+          bytesRead,
+          length - bytesRead,
+          position + bytesRead,
+        );
+
+        if (result.bytesRead === 0) break;
+        bytesRead += result.bytesRead;
+      }
+
+      return { buffer, bytesRead };
+    };
+
+    const { buffer: header, bytesRead: headerBytes } = await readAt(12, 0);
+
+    if (
+      headerBytes < 12 ||
+      header.toString("ascii", 0, 4) !== "RIFF" ||
+      header.toString("ascii", 8, 12) !== "WAVE"
+    ) {
       throw new Error(`${path} is not a WAV file`);
     }
+
     let pos = 12;
-    let fmt: { channels: number; sampleRate: number; bits: number } | null = null;
-    while (pos + 8 <= head.length) {
-      const id = head.toString("ascii", pos, pos + 4);
-      const len = head.readUInt32LE(pos + 4);
+    let fmt: {
+      channels: number;
+      sampleRate: number;
+      bits: number;
+    } | null = null;
+
+    while (pos + 8 <= size) {
+      const { buffer: chunkHeader, bytesRead } = await readAt(8, pos);
+
+      if (bytesRead < 8) break;
+
+      const id = chunkHeader.toString("ascii", 0, 4);
+      const len = chunkHeader.readUInt32LE(4);
       const body = pos + 8;
+
       if (id === "fmt ") {
-        if (len < 16 || body + 16 > head.length || len > size - body) {
+        if (len < 16 || len > size - body) {
           throw new Error(`${path} has an incomplete WAV format chunk`);
         }
-        const format = head.readUInt16LE(body);
+
+        const { buffer: fmtHeader, bytesRead: fmtBytes } = await readAt(
+          16,
+          body,
+        );
+
+        if (fmtBytes < 16) {
+          throw new Error(`${path} has an incomplete WAV format chunk`);
+        }
+
+        const format = fmtHeader.readUInt16LE(0);
         let supportedPcm = format === 1;
+        let fmtData = fmtHeader;
+
         if (format === 0xfffe) {
-          if (len < 40 || body + 40 > head.length || len > size - body || head.readUInt16LE(body + 16) < 22) {
-            throw new Error(`${path} has an incomplete WAV extensible format chunk`);
+          if (len < 40) {
+            throw new Error(
+              `${path} has an incomplete WAV extensible format chunk`,
+            );
           }
-          supportedPcm = head.subarray(body + 24, body + 40).equals(
-            Buffer.from([1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]),
+
+          const result = await readAt(40, body);
+          fmtData = result.buffer;
+
+          if (
+            result.bytesRead < 40 ||
+            fmtData.readUInt16LE(16) < 22
+          ) {
+            throw new Error(
+              `${path} has an incomplete WAV extensible format chunk`,
+            );
+          }
+
+          supportedPcm = fmtData.subarray(24, 40).equals(
+            Buffer.from([
+              1, 0, 0, 0, 0, 0, 16, 0,
+              128, 0, 0, 170, 0, 56, 155, 113,
+            ]),
           );
         }
+
         if (!supportedPcm) {
-          throw new Error(`${path} uses unsupported WAV encoding format ${format}; only PCM is supported`);
+          throw new Error(
+            `${path} uses unsupported WAV encoding format ${format}; only PCM is supported`,
+          );
         }
-        const channels = head.readUInt16LE(body + 2);
-        const sampleRate = head.readUInt32LE(body + 4);
-        const bits = head.readUInt16LE(body + 14);
+
+        const channels = fmtData.readUInt16LE(2);
+        const sampleRate = fmtData.readUInt32LE(4);
+        const bits = fmtData.readUInt16LE(14);
+
         if (channels === 0 || sampleRate === 0 || bits === 0) {
           throw new Error(`${path} has invalid WAV format information`);
         }
+
         fmt = {
           channels,
           sampleRate,
@@ -260,9 +334,12 @@ export async function readWavInfo(path: string): Promise<WavInfo> {
         };
       } else if (id === "data") {
         if (!fmt) break;
+
         // A streamed WAV can carry a placeholder length; trust the file size.
         const dataBytes = Math.min(len, size - body);
-        const bytesPerSec = fmt.sampleRate * fmt.channels * (fmt.bits / 8);
+        const bytesPerSec =
+          fmt.sampleRate * fmt.channels * (fmt.bits / 8);
+
         return {
           sampleRate: fmt.sampleRate,
           channels: fmt.channels,
@@ -272,8 +349,11 @@ export async function readWavInfo(path: string): Promise<WavInfo> {
           durationSec: dataBytes / bytesPerSec,
         };
       }
+
+      // Skip the chunk body and its optional padding byte.
       pos = body + len + (len % 2);
     }
+
     throw new Error(`${path} has no PCM data chunk`);
   } finally {
     await fh.close();
